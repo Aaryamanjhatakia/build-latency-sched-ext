@@ -13,7 +13,6 @@ Its reserved CPUs act like an express lane for interactive work. Builds may use 
 - These three files *are* `build_latency`: `scx_simple.bpf.c` holds the scheduling policy, which runs in the kernel, and `scx_simple.c` is the user-space loader.
 - While the scheduler is attached, `cat /sys/kernel/sched_ext/root/ops` prints `build_latency`.
 
-- **Report:** [`report/report.pdf`](report/report.pdf)
 - **Demo video (Zoom):** https://stonybrook.zoom.us/rec/share/D13aOxTZXybcdXZWgFlfl2nOjCI8MdJFu8T-nYrvHn8JeU7HHU94bS08n37BVIFw.WV4g-OVEZSHDdWsr
 
 ## Key result
@@ -47,9 +46,8 @@ The full analysis is in [`results/final-20261210-175044/analysis.md`](results/fi
 | `eval/eval_build_latency.py` | Runs one evaluation (configurations × rounds, interleaved) |
 | `eval/run_final_eval.sh` | The exact final evaluation: main experiment plus three sensitivity sweeps |
 | `eval/analyze_final.py` | Pre-registered statistics: paired log ratios, t and Wilcoxon tests, Holm correction |
-| `eval/make_figures.py` | The report's figures |
-| `results/final-20261210-175044/` | Raw data for the report: `results.csv`, `summary.md`, `system.txt` (machine settings and SHA-256 hashes), per-run probe samples and scheduler output |
-| `report/` | LaTeX source (USENIX template), figures, and the compiled PDF |
+| `eval/make_figures.py` | Plots of the results: build time against p99 lateness, the lateness distribution, and per-CPU utilization |
+| `results/final-20261210-175044/` | Raw data from the final evaluation: `results.csv`, `summary.md`, `system.txt` (machine settings and SHA-256 hashes), per-run probe samples and scheduler output |
 | `scripts/setup.sh` | Builds everything from a clean kernel source tree |
 | `scripts/demo.sh` | The live demo from the video: loads the scheduler, runs the workload with live counters, unloads it |
 
@@ -63,8 +61,6 @@ Tested on Ubuntu with kernel `7.0.0-43-generic` in a 4-vCPU VirtualBox VM.
 sudo apt install linux-source-7.0.0 clang llvm gcc make libelf-dev zlib1g-dev python3
 # for the analysis and figures:
 sudo apt install python3-scipy python3-matplotlib
-# for the report:
-sudo apt install texlive-latex-extra texlive-fonts-recommended texlive-latex-recommended latexmk
 ```
 
 ## Build
@@ -161,7 +157,7 @@ How each run is controlled:
 - **Cache protocol:** one unmeasured build warms the page cache before the first round, and every measured build writes to a fresh, empty output directory.
 - **Discarded runs:** a run is thrown away and repeated if the host paused the VM (the guest wall clock jumped ahead of `CLOCK_MONOTONIC` by more than 2 s) or if the scheduler exited.
 
-Running the two analysis scripts on `results/final-20261210-175044` reproduces `analysis.md` and the report's figures exactly.
+Running `analyze_final.py` on `results/final-20261210-175044` reproduces its `analysis.md` exactly.
 
 Tips for a VM:
 - Close other applications inside the guest.
@@ -173,7 +169,6 @@ Tips for a VM:
 - **Upstream code:** `build_latency` is derived from the `scx_simple` example scheduler in the Linux kernel (`tools/sched_ext/`), by Meta Platforms, Tejun Heo and David Vernet, licensed under GPL-2.0. The unmodified files are in `upstream/`, and `upstream/build_latency.patch` shows every change.
 - **My additions:** cgroup classification, fixed reservation, bounded borrowing and reclaim, the pinned-task and starvation rules, the statistics, the test harness, the latency probe, and the evaluation and analysis scripts.
 - **AI tools:** Anthropic's Claude Code and OpenAI's Codex CLI assisted with coding, debugging, analysis and writing. I chose the direction, ran and verified all experiments, and am responsible for the results.
-- **Report template:** the USENIX LaTeX template (`report/usenix2019_v3.sty`).
 
 ## License
 
