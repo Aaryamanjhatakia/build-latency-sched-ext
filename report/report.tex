@@ -39,7 +39,7 @@ That protects the interactive program, but interactive programs spend most of th
 The build is left with fewer CPUs and takes longer.
 
 This project asks whether a scheduler can reserve CPUs for interactive work and still let the build use them while they are idle.
-My proposal stated two hypotheses:
+I tested two hypotheses:
 \textbf{H1}, the interactive task's tail wake-up delay (p99) is lower than under EEVDF; and
 \textbf{H2}, the build finishes sooner than with a static cpuset split.
 
@@ -117,8 +117,10 @@ When a test gets stuck, the harness saves the kernel's scheduling state for the 
 That is how I found both the pinned-task problem and the slow ticks.
 
 \section{Evaluation}
-\textbf{Setup.} All experiments ran in an Ubuntu virtual machine under VirtualBox, with 4 CPUs, 4\,GB of RAM, and Linux 7.0.
+\textbf{Setup.} All experiments ran in an Ubuntu 26.04 virtual machine under VirtualBox, with 4 virtual CPUs and 4\,GB of RAM, on an AMD Ryzen~9 5900HS host.
+The guest kernel is 7.0.0-43-generic (\texttt{CONFIG\_HZ=1000}, \texttt{PREEMPT\_DYNAMIC}), with the \texttt{acpi\_pm} clocksource and gcc 15.2.
 With VirtualBox's KVM paravirtualization setting, the guest froze even when no custom scheduler was loaded, so I switched that setting to ``None''.
+Every run records these settings and the SHA-256 hashes of the scheduler, probe, and scripts.
 
 \textbf{Workloads.} A small \emph{probe} program stands in for an interactive application.
 It wakes up every 10\,ms, does 1\,ms of work, and records how late each wake-up was compared with when it should have happened.
@@ -126,7 +128,8 @@ I call this delay its \emph{lateness}.
 I report the 99th percentile (\emph{p99}), the delay that 99\% of wake-ups stay under.
 A user rarely notices the average delay but does notice the occasional long stall, so the tail is what matters here.
 If a wake-up is so late that the probe's work is not done before the next period starts, it counts as a \emph{deadline miss}.
-The \emph{build} is the kernel's \texttt{libbpf} library, built from scratch 10 times in a row with \texttt{make -j4}.
+The \emph{build} is the kernel's \texttt{libbpf} library, built from scratch 10 times in a row with \texttt{make -j4}, each time into a new, empty output directory.
+One unmeasured build before the first round warms the file cache, so every measured build is a clean build with a warm cache; ccache is not installed.
 The probe and the build run in separate cgroups.
 
 \textbf{Configurations.}
@@ -136,6 +139,7 @@ The probe and the build run in separate cgroups.
 \emph{scx}: \bl{} with no reserved CPUs, which behaves like the original \texttt{scx\_simple}.
 \emph{reserve}: \bl{} reserving CPUs 0--1, without borrowing.
 \emph{borrow}: \bl{} reserving CPUs 0--1, with borrowing.
+The figures label \emph{scx} as ``sched\_ext, no reservation'' and \emph{borrow} as ``reserve + borrow''.
 
 \textbf{Method.} I wrote down the analysis plan before collecting any data.
 I ran 10 rounds, a number chosen from two pilot runs.
@@ -146,7 +150,6 @@ This happened 4 times, and after the repeats all 60 runs were usable.
 
 \begin{figure}[t]
 \centering\includegraphics[width=\columnwidth]{figs/tradeoff.pdf}
-\vspace{-6mm}
 \caption{Build time against the probe's p99 lateness. Each small mark is one round and each large mark is the mean of 10 rounds. Lower and further left is better. The static and reserve means sit on top of each other.}
 \label{fig:tradeoff}
 \end{figure}
@@ -202,19 +205,17 @@ Borrowing also built faster than EEVDF, and the probe never missed a deadline.
 
 Borrowing is not free, though.
 Its p99 is about 1\,ms higher than with strict reservation (\emph{reserve} or \emph{static}), where the reserved CPUs are never lent out.
-\emph{reserve} and \emph{static} performed about the same.
+I found no difference in build time between \emph{reserve} and \emph{static} ($p=0.88$), but that does not prove they are equal.
 The original sched\_ext policy (\emph{scx}) built quickly, but its p99 lateness was more than twice EEVDF's.
 
 \begin{figure}[t]
 \centering\includegraphics[width=\columnwidth]{figs/ccdf.pdf}
-\vspace{-6mm}
 \caption{How often the probe woke up later than a given delay, over all wake-ups in the 10 rounds (both axes logarithmic). A curve that drops sooner means fewer long delays.}
 \label{fig:ccdf}
 \end{figure}
 
 \begin{figure}[t]
 \centering\includegraphics[width=\columnwidth]{figs/percpu.pdf}
-\vspace{-6mm}
 \caption{How busy each CPU was during the build, averaged over 10 rounds. CPUs 0 and 1 are the reserved ones.}
 \label{fig:percpu}
 \end{figure}
@@ -245,7 +246,7 @@ This means that when the probe wakes up, a build task is usually already on its 
 Getting the CPU back takes a kick, an interrupt, and a switch between tasks, and each step adds a little delay.
 The 5\,ms borrowing limit caps the worst case, since even if a kick were missed, the build would give up the CPU within 5\,ms.
 Figure~\ref{fig:ccdf} is consistent with this.
-Borrowing's delays stop at about 5 to 6\,ms, while EEVDF's go past 20\,ms.
+Borrowing's worst delay in all 10 rounds was 5.7\,ms, while EEVDF's worst delay in a round was typically about 12\,ms.
 A shorter limit would probably reduce the delay further at the cost of more task switches, but I did not test other limits.
 
 \textbf{Why reserve trails static with one reserved CPU.} With only CPU~0 reserved, the probe shares it with every unrelated task that \bl{} sends there.
@@ -254,11 +255,12 @@ With only 3 rounds, I treat this as something to look into rather than a firm re
 
 \textbf{Limitations.}
 (1)~All results come from one 4-CPU virtual machine.
+The host can interfere: I caught and repeated runs where it paused the VM, but VirtualBox does not report steal time with paravirtualization set to ``None'', so smaller interference would go unnoticed.
 Even the probe running alone is about 1\,ms late at p99, which limits how small a difference I can measure.
 (2)~The probe is a synthetic stand-in for a real interactive program, and the build is small: one \texttt{libbpf} build takes only about 2\,s.
 (3)~Borrowing stops whenever any foreground task is waiting anywhere, which is more cautious than it needs to be.
 The pinned-task rule also lets a CPU-heavy pinned task take up to about half of a reserved CPU.
-(4)~The VM has no hyperthreads or NUMA nodes, so the topology awareness mentioned in my proposal had nothing to work with.
+(4)~The VM has no hyperthreads or NUMA nodes, so \bl{} ignores CPU topology; on real hardware, which CPUs are reserved may matter.
 (5)~The sensitivity runs used only 3 rounds each, so they show trends, not proven differences.
 
 \section{Conclusion}
@@ -281,7 +283,8 @@ The following are my additions: classification, reservation, borrowing and recla
 AI tools assisted with coding, debugging, analysis and drafting this report: Anthropic's Claude Code and OpenAI's Codex CLI.
 I chose the project direction, ran and verified all experiments on my VM, and am responsible for the code and results.
 
-{\footnotesize \bibliographystyle{plain}
-\bibliography{refs}}
+{\raggedright
+\bibliographystyle{plain}
+\bibliography{refs}\par}
 
 \end{document}
