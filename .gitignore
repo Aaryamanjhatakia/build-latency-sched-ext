@@ -1,0 +1,13 @@
+# Kernel tree extracted by scripts/setup.sh, and build outputs
+/linux-source-7.0.0/
+/eval/latency_probe
+/Logs/
+__pycache__/
+# LaTeX build files
+/report/*.aux
+/report/*.bbl
+/report/*.blg
+/report/*.log
+/report/*.out
+/report/*.fls
+/report/*.fdb_latexmk

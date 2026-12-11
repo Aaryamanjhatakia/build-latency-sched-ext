@@ -1,0 +1,14 @@
+date: 2026-12-10 17:50:44 EST
+command: /home/aaryaman/os-project/eval/eval_build_latency.py --rounds 10 --configs idle,eevdf,scx,static,reserve,borrow --out /home/aaryaman/os-project/Logs/final-20261210-175044/main
+configs: idle,eevdf,scx,static,reserve,borrow rounds=10 builds=10 jobs=4 period_us=10000 work_us=1000 idle_s=15 reserve_mask=0x3 warmup=True
+uname: Linux os-scheduler-VirtualBox 7.0.0-43-generic #43-Ubuntu SMP PREEMPT_DYNAMIC Fri Oct 23 13:25:25 UTC 2026 x86_64 GNU/Linux
+cmdline: BOOT_IMAGE=/boot/vmlinuz-7.0.0-43-generic root=UUID=0dab50d2-426b-4e45-89f7-912e121bbdcc ro quiet splash crashkernel=2G-4G:320M,4G-32G:512M,32G-64G:1024M,64G-128G:2048M,128G-:4096M
+clocksource: acpi_pm
+config_hz: CONFIG_NO_HZ_FULL=y CONFIG_PREEMPT_BUILD=y CONFIG_PREEMPT_LAZY=y CONFIG_PREEMPT_COUNT=y CONFIG_PREEMPTION=y CONFIG_PREEMPT_DYNAMIC=y CONFIG_PREEMPT_RCU=y CONFIG_HZ=1000 CONFIG_PREEMPT_NOTIFIERS=y
+cpu: CPU(s): 4; Model name: AMD Ryzen 9 5900HS with Radeon Graphics; Thread(s) per core: 1; Hypervisor vendor: Innotek GmbH; NUMA node(s): 1
+memory: Mem:            3398        1183         589          48        1953        2215
+compiler: gcc (Ubuntu 15.2.0-16ubuntu1) 15.2.0
+ccache_in_path: False
+sha256 scheduler: 1a99188eb7fbdafa3375418a2258c81c3cdbf01e972d7d81e3643077afc07a1f  /home/aaryaman/os-project/linux-source-7.0.0/tools/sched_ext/build/bin/scx_simple
+sha256 probe: 7bd0487b8daf2852ec2274cfe37b5cea1d53cc03e1821b15f20b1b3f3498a80d  /home/aaryaman/os-project/eval/latency_probe
+sha256 eval script: 45f7bf67d09fdc0ada5b6bf8d0f5d53c57c69b9d1c4370e1fcabf99a7f463092  /home/aaryaman/os-project/eval/eval_build_latency.py
