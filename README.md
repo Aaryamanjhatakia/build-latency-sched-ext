@@ -14,7 +14,7 @@ Its reserved CPUs act like an express lane for interactive work. Builds may use 
 - While the scheduler is attached, `cat /sys/kernel/sched_ext/root/ops` prints `build_latency`.
 
 - **Report:** [`report/report.pdf`](report/report.pdf)
-- **Demo video (Zoom):** _link to be added_
+- **Demo video (Zoom):** https://stonybrook.zoom.us/rec/share/D13aOxTZXybcdXZWgFlfl2nOjCI8MdJFu8T-nYrvHn8JeU7HHU94bS08n37BVIFw.WV4g-OVEZSHDdWsr
 
 ## Key result
 
@@ -51,6 +51,7 @@ The full analysis is in [`results/final-20261210-175044/analysis.md`](results/fi
 | `results/final-20261210-175044/` | Raw data for the report: `results.csv`, `summary.md`, `system.txt` (machine settings and SHA-256 hashes), per-run probe samples and scheduler output |
 | `report/` | LaTeX source (USENIX template), figures, and the compiled PDF |
 | `scripts/setup.sh` | Builds everything from a clean kernel source tree |
+| `scripts/demo.sh` | The live demo from the video: loads the scheduler, runs the workload with live counters, unloads it |
 
 ## Requirements
 
@@ -115,6 +116,22 @@ The loader prints per-CPU counters every second, including how often build tasks
 | `-w COMM` | Report PIDs with this task name by class and their run counts by CPU (used by the tests) |
 | `-f` | FIFO instead of weighted virtual time within each queue |
 | `-v` | libbpf debug output |
+
+## Live demo
+
+This is the script shown in the demo video. It needs root and takes about two minutes:
+
+```bash
+sudo bash scripts/demo.sh
+```
+
+It waits for Enter between steps:
+1. **Setup:** prints the system details and creates two cgroups, `/sys/fs/cgroup/demo-foreground` and `/sys/fs/cgroup/demo-build`.
+2. **Load:** loads `build_latency` with `-r 0x3 -b`; `/sys/kernel/sched_ext/state` changes to `enabled` and `root/ops` reads `build_latency`.
+3. **Run:** starts the latency probe and repeated `libbpf` builds with `make -j4`. A live line shows how many times foreground and build tasks ran, plus borrows and reclaims on CPUs 0-1. Press Enter to stop (it stops by itself after 60 s). It then prints borrows and reclaims per CPU, which only ever happen on the reserved CPUs.
+4. **Unload:** the state changes back to `disabled`.
+
+The script removes its cgroups and unloads the scheduler on exit, including on Ctrl+C.
 
 ## Functional tests
 

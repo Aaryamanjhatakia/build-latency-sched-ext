@@ -5,8 +5,8 @@
 \usepackage{amsmath}
 
 % ---- Fill these in before submitting ----
-\newcommand{\zoomlink}{\textbf{[ZOOM DEMO LINK]}}
-\newcommand{\codelink}{\textbf{[IMPLEMENTATION LINK]}}
+\newcommand{\zoomlink}{{\def\UrlBreaks{\do\a\do\b\do\c\do\d\do\e\do\f\do\g\do\h\do\i\do\j\do\k\do\l\do\m\do\n\do\o\do\p\do\q\do\r\do\s\do\t\do\u\do\v\do\w\do\x\do\y\do\z\do\A\do\B\do\C\do\D\do\E\do\F\do\G\do\H\do\I\do\J\do\K\do\L\do\M\do\N\do\O\do\P\do\Q\do\R\do\S\do\T\do\U\do\V\do\W\do\X\do\Y\do\Z\do\0\do\1\do\2\do\3\do\4\do\5\do\6\do\7\do\8\do\9}\url{https://stonybrook.zoom.us/rec/share/D13aOxTZXybcdXZWgFlfl2nOjCI8MdJFu8T-nYrvHn8JeU7HHU94bS08n37BVIFw.WV4g-OVEZSHDdWsr}}}
+\newcommand{\codelink}{\url{https://github.com/Aaryamanjhatakia/build-latency-sched-ext}}
 % -----------------------------------------
 
 \newcommand{\bl}{\texttt{build\_latency}}
@@ -18,118 +18,136 @@
 \maketitle
 
 \begin{abstract}
-A parallel build can saturate every CPU, and an interactive task that shares those CPUs wakes up late.
-Reserving CPUs for interactive work fixes latency but wastes the reserved CPUs whenever that work sleeps.
-I built \bl, a sched\_ext scheduler in eBPF that classifies tasks by cgroup, reserves CPUs for foreground work, and lets build tasks \emph{borrow} idle reserved CPUs in 5\,ms slices that a waking foreground task reclaims with an inter-processor kick.
-In a pre-registered evaluation (10 interleaved rounds per configuration, paired tests with Holm correction), borrowing cut the foreground probe's p99 wake-up lateness to 0.55$\times$ that of Linux's EEVDF (95\% CI 0.51--0.60) and built 0.58$\times$ as long as a static cpuset split (CI 0.56--0.60), with zero deadline misses.
-The price is about 1\,ms of p99 relative to strict isolation, which I trace to the reclaim path.
+A parallel build such as \texttt{make -j4} can keep every CPU busy.
+An interactive program running at the same time, like an editor or a music player, then has to wait its turn and starts to feel sluggish.
+Reserving a few CPUs for interactive work solves this, but those CPUs go unused whenever the interactive program is idle, and the build slows down.
+I built \bl, a Linux scheduler written in eBPF using sched\_ext, to keep the benefit of reserved CPUs without most of that cost.
+It reserves CPUs for interactive (\emph{foreground}) tasks, lets build tasks \emph{borrow} them while they are idle, and takes them back as soon as a foreground task wakes up.
+In my experiments, the foreground task's 99th-percentile wake-up delay was 45\% lower than under Linux's default scheduler (EEVDF), and the build took 42\% less time than with a fixed split of the CPUs.
+Both results held in every one of the 10 rounds.
 \end{abstract}
 
 \section{Introduction}
-Developers routinely run \texttt{make -j$N$} while using an editor, a browser, or an audio stream on the same machine.
-The build creates more runnable threads than CPUs, so a latency-sensitive thread that wakes up must compete for a CPU.
-Linux's default EEVDF scheduler~\cite{eevdfdoc,stoica95} treats all of these threads as peers; it reasons about fairness and virtual deadlines, not about which thread a human is waiting for.
-The usual workaround, pinning the build to a subset of CPUs with a cpuset, protects latency but leaves the other CPUs idle whenever the interactive task sleeps, which is most of the time.
+It is common to start a large build with \texttt{make -j$N$} and keep working in an editor or browser while it runs.
+The build creates more runnable threads than there are CPUs.
+Every time an interactive thread wakes up, it has to compete with those threads for a CPU, and sometimes it starts late.
+Linux's default scheduler, EEVDF~\cite{eevdfdoc,stoica95}, is built to be fair to every thread.
+It has no way of knowing which one the user is actually waiting for.
 
-This project asks: \emph{can opportunistic CPU reservation improve interactive tail latency during a parallel build while costing less build throughput than static partitioning?}
-The hypotheses, fixed in the proposal, were (H1) lower foreground p99 lateness than EEVDF and (H2) a shorter build than a static cpuset split.
+The usual workaround is to confine the build to some of the CPUs with a cpuset.
+That protects the interactive program, but interactive programs spend most of their time asleep, so the CPUs set aside for them are mostly idle.
+The build is left with fewer CPUs and takes longer.
+
+This project asks whether a scheduler can reserve CPUs for interactive work and still let the build use them while they are idle.
+My proposal stated two hypotheses:
+\textbf{H1}, the interactive task's tail wake-up delay (p99) is lower than under EEVDF; and
+\textbf{H2}, the build finishes sooner than with a static cpuset split.
 
 \textbf{Contributions.}
-(1)~\bl, a sched\_ext~\cite{scxdoc} scheduler (Section~\ref{sec:design}) that classifies tasks by cgroup v2 membership, reserves CPUs for foreground work, and implements bounded borrowing with event-driven reclaim.
-(2)~A diagnosis of why a tick-driven design fails in a VM where the scheduler tick runs at roughly 40--60\,Hz, and an event-driven replacement.
-(3)~A test harness (9 placement cases, 5 borrowing cases) and a pre-registered, paired evaluation against EEVDF, a static cpuset, fixed reservation, and the sched\_ext policy without reservation, with sensitivity sweeps over build parallelism, duty cycle, and reservation size.
+(1)~\bl, a sched\_ext~\cite{scxdoc} scheduler that reserves CPUs for foreground tasks and lets build tasks borrow them for short periods (Section~\ref{sec:design}).
+(2)~An account of why my first, timer-based design did not work in a virtual machine, and the event-driven design that replaced it.
+(3)~Automated tests, and an evaluation planned in advance that compares \bl{} with EEVDF, a static cpuset split, and two reduced versions of \bl.
 
 \section{Background}
-\textbf{EEVDF.} Since Linux 6.6 the fair class uses Earliest Eligible Virtual Deadline First~\cite{stoica95,eevdfdoc}.
-Each task has a virtual runtime and a \emph{lag}; tasks with non-negative lag are eligible, and among them the one with the earliest virtual deadline (eligible time plus slice divided by weight) runs.
-A waking task may preempt the current task if its deadline is earlier.
-EEVDF gives latency-sensitive tasks short slices if they ask for them, but it has no notion that one cgroup is ``interactive'' and another is ``build'': a probe competing with four compiler processes per CPU still waits behind them some of the time.
+\textbf{EEVDF.} Since Linux 6.6, ordinary tasks are scheduled by Earliest Eligible Virtual Deadline First~\cite{stoica95,eevdfdoc}.
+EEVDF tracks how much CPU time each task has received compared with its fair share.
+A task that wakes up can preempt the running task only if it is still owed time and its deadline comes sooner.
+EEVDF has no idea that one group of tasks is interactive and another is a build, so an interactive task can end up waiting behind a compiler.
 
-\textbf{sched\_ext.} The extensible scheduler class~\cite{scxdoc} lets a BPF program implement scheduling policy through callbacks: \texttt{select\_cpu} (pick a CPU at wake-up), \texttt{enqueue} (queue a runnable task), \texttt{dispatch} (a CPU needs work), \texttt{tick}, \texttt{running} and \texttt{stopping}.
-Tasks live in \emph{dispatch queues} (DSQs): per-CPU local DSQs that the core scheduler runs from, and custom DSQs that the BPF program creates and moves tasks from.
-Kfuncs such as \texttt{scx\_bpf\_kick\_cpu} send a CPU an IPI, optionally preempting its current task (\texttt{SCX\_KICK\_PREEMPT}).
-If a runnable task is not scheduled for 30\,s, a watchdog ejects the BPF scheduler and the system falls back to the fair class, so mistakes are survivable.
-I started from the upstream \texttt{scx\_simple} example~\cite{scxsimple}: one shared DSQ ordered by weighted virtual time, 20\,ms slices, and no wake-up preemption.
+\textbf{sched\_ext.} The extensible scheduler class~\cite{scxdoc} lets a BPF program, loaded while the system runs, decide how tasks are scheduled.
+The kernel calls the program at specific points, for example when a task wakes up (\texttt{select\_cpu} and \texttt{enqueue}) and when a CPU needs something to run (\texttt{dispatch}).
+The program holds waiting tasks in its own queues, called dispatch queues (DSQs).
+It can also \emph{kick} a CPU: it sends that CPU an interrupt that makes it choose a new task right away.
+If a runnable task is left waiting for 30\,s, the kernel unloads the program and falls back to EEVDF, so a buggy scheduler cannot hang the machine.
+I started from the kernel's \texttt{scx\_simple} example~\cite{scxsimple}, which keeps all tasks in one shared queue and lets each run for up to 20\,ms at a time.
 
-\textbf{cgroup v2 and cpusets.} Each task belongs to one cgroup in the unified hierarchy~\cite{cgroupdoc}; the cgroup's kernfs node id is a stable identifier readable from BPF.
-A cpuset restricts a cgroup's tasks to a CPU subset, which is the static-partitioning baseline.
+\textbf{cgroups and cpusets.} Linux places every process in a cgroup~\cite{cgroupdoc}, and new processes join their parent's cgroup.
+A cpuset limits a cgroup to a chosen set of CPUs.
+The static split I compare against is built this way.
 
 \section{Design and Implementation}
 \label{sec:design}
-\bl{} is named for the problem it targets: interactive latency during builds.
-Its reserved CPUs act like an express lane for interactive work: builds may use the lane while it is empty, and must leave the moment an interactive task arrives.
-The source keeps the upstream file names \texttt{scx\_simple.\{bpf.c,c,h\}}.
+\textbf{Overview.} \bl{} follows four rules:
+\begin{enumerate}\itemsep0pt
+\item \emph{Classify} each task as foreground, build, or unrelated, based on its cgroup.
+\item \emph{Reserve} some CPUs (CPUs 0 and 1 in my experiments) for foreground tasks.
+\item \emph{Borrow:} a build task may run on an idle reserved CPU, but for no more than 5\,ms at a time.
+\item \emph{Reclaim:} when a foreground task wakes up, it takes its CPU back from the build at once.
+\end{enumerate}
+One way to picture this is an express lane on a highway.
+The build may use the lane while it is empty, but it has to leave as soon as an interactive task shows up.
+The source files keep the upstream names \texttt{scx\_simple.\{bpf.c,c,h\}}.
 
-\textbf{Classification.} The loader takes \texttt{-F DIR} and \texttt{-B DIR}; it passes the inode ids of the foreground and build cgroups to BPF as read-only constants.
-\texttt{task\_class()} compares \texttt{p->cgroups->dfl\_cgrp->kn->id} against them, so a compiler child (\texttt{cc1}) inherits its class from the \texttt{gcc} driver with no per-process bookkeeping.
-Every other task is \emph{unrelated} and keeps ordinary scheduling.
+\textbf{Classification.} The user gives the loader two cgroup directories, one with \texttt{-F} (foreground) and one with \texttt{-B} (build).
+For every task, \bl{} checks whether it belongs to either cgroup.
+Compilers started by \texttt{make} inherit the build's cgroup, so they are classified correctly without any per-process tracking.
+Tasks in neither cgroup, such as system daemons, count as \emph{unrelated} and are scheduled normally.
 
-\textbf{Fixed reservation} (\texttt{-r MASK}, e.g.\ \texttt{0x3} reserves CPUs 0--1).
-Three custom DSQs replace the single shared queue: \texttt{FOREGROUND}, \texttt{BUILD}, and \texttt{SHARED} (unrelated tasks), each ordered by virtual time.
-At wake-up, a foreground task looks for an idle CPU only among reserved CPUs and a build task only among non-reserved CPUs (\texttt{scx\_bpf\_select\_cpu\_and}); if the task's affinity excludes its domain it falls back to its affinity, so a user who pins a build to CPU~1 still gets it run.
-On a reserved CPU, \texttt{dispatch} takes foreground work first but gives a waiting unrelated task one turn after every four foreground slices (\texttt{FOREGROUND\_BURST}), so system daemons cannot starve.
-Non-reserved CPUs prefer build work and may also run foreground work if a reserved CPU is not available.
+\textbf{Reservation} (\texttt{-r MASK}, where \texttt{0x3} means CPUs 0 and 1).
+Foreground, build, and unrelated tasks wait in three separate queues.
+A foreground task that wakes up looks for an idle reserved CPU, and a build task looks for an idle non-reserved one.
+If a task is not allowed to run on its usual CPUs (for example, a build pinned to CPU~1), it runs where it is allowed.
+A reserved CPU always prefers foreground work.
+After every four foreground turns, though, it gives one turn to a waiting unrelated task, so system services cannot be starved.
 
-\textbf{Bounded borrowing} (\texttt{-b}).
-When a build task wakes and every non-reserved CPU is busy, it may take an idle reserved CPU, but only with a 5\,ms slice (\texttt{BORROW\_SLICE}, a quarter of the default) and only while no foreground task is queued anywhere.
-A reserved CPU that finds nothing else to run in \texttt{dispatch} also pulls from \texttt{BUILD}.
-\texttt{running} marks the CPU as borrowed with an atomic store, and \texttt{stopping} clears it.
-\emph{Reclaim} happens at the foreground task's enqueue: if its reserved CPU is borrowed (or, failing that, any borrowed reserved CPU in its affinity), \texttt{enqueue} sends \texttt{SCX\_KICK\_PREEMPT}, which zeroes the build's slice and reschedules that CPU through an IPI.
-A race remains: a build may start borrowing just as a foreground task is queued, after enqueue checked the flag.
-To close it, \texttt{running} checks the foreground DSQ after setting the flag and preempts itself if it is non-empty.
-Each side performs a full-barrier atomic before reading the other's state, so at least one side sees the other.
+\textbf{Borrowing and reclaim} (\texttt{-b}).
+If every non-reserved CPU is busy and no foreground task is waiting, a build task may run on an idle reserved CPU for up to 5\,ms.
+When a foreground task wakes up and finds a build running on its CPU, \bl{} kicks that CPU with \texttt{SCX\_KICK\_PREEMPT}.
+The build is stopped and the foreground task runs.
+This leaves one race to handle.
+A build can start borrowing at the same instant a foreground task arrives, and each side may miss the other.
+To close this gap, a build that has just started borrowing checks the foreground queue once more and gives the CPU back if anything is waiting.
 
-\textbf{Why event-driven, not tick-driven.}
-My first fix for a starvation bug (below) was a guard in \texttt{ops.tick} that cut a foreground slice if unrelated work had waited 100\,ms.
-It never fired often enough: under load, \texttt{ops.tick} ran only about 40--60 times per second per CPU in this VM, against a configured 1000\,Hz, so a 20\,ms slice could last 300\,ms.
-The tick guard is still present, but every latency-critical action, including reclaim, now happens on an event (an enqueue) and is delivered by an IPI.
+\textbf{Why event-driven, not timer-driven.}
+My first design checked for waiting tasks on every timer tick.
+The kernel was configured for 1000 ticks per second, but under load each CPU in this VM received only about 40 to 60.
+A 20\,ms turn could therefore stretch to 300\,ms.
+As a result, every time-critical decision in \bl, including reclaim, is now made when a task wakes up, and the kick reaches the CPU immediately.
 
-\textbf{Pinned tasks on reserved CPUs.}
-The harness found that an unrelated compile pinned to reserved CPU~1 could wait over 10\,s while two foreground workers kept CPU~1 busy: its only chance to run was the one-in-five turn, and with the slow tick those turns were seconds apart.
-\bl{} now inserts a task whose affinity is a single reserved CPU directly into that CPU's local DSQ and preempts the current task, rate-limited to once per 80\,ms per CPU.
-This bounds the wait of pinned work at the cost of letting a pinned CPU hog take up to about half a reserved CPU.
+\textbf{Pinned tasks.}
+The tests found that a task pinned to a single reserved CPU could wait more than 10\,s.
+It only ran during the occasional turn given to unrelated tasks, and with the slow ticks those turns came seconds apart.
+\bl{} now lets such a task interrupt its reserved CPU, but at most once every 80\,ms.
 
-\textbf{Implementation and testing.}
-The BPF program grew from 161 lines in upstream \texttt{scx\_simple} to 655, and the loader from 110 to 231, which adds the options, per-CPU counters, and per-second statistics.
-A 449-line Python harness runs real \texttt{gcc} compiles in foreground, build, and unrelated cgroups, with CPU-hogging load and various affinities.
-It checks classification, placement (9 cases, e.g.\ a build allowed on CPUs 0--3 must run only on 2--3 under reservation), and borrowing (5 cases, e.g.\ the reclaim counter must grow when a foreground compile wakes).
-Reservation passed 9/9 cases three runs in a row; borrowing passed 5/5 together with a 9/9 regression run.
-On timeout, the harness dumps \texttt{/proc} scheduling state for the stuck tasks; that is how the pinned-task starvation and the slow tick were found.
+\textbf{Testing.}
+A Python test harness runs real \texttt{gcc} compiles in all three cgroups, with background load and different CPU pinnings.
+It checks that tasks are classified correctly, that they run on the right CPUs (9 cases), and that borrowing and reclaim happen when they should (5 cases).
+The 9 placement cases passed three runs in a row, and the 5 borrowing cases passed as well.
+When a test gets stuck, the harness saves the kernel's scheduling state for the stuck tasks.
+That is how I found both the pinned-task problem and the slow ticks.
 
 \section{Evaluation}
-\textbf{Setup.} Ubuntu VM under VirtualBox: 4~vCPUs on an AMD Ryzen~9 5900HS host, 4\,GB RAM (3.3\,GiB usable), kernel 7.0.0-43-generic (\texttt{CONFIG\_HZ=1000}, \texttt{PREEMPT\_DYNAMIC}), clocksource \texttt{acpi\_pm}, gcc 15.2.
-Early experiments with the KVM paravirtualization interface froze the whole guest; I found this with a control run with no scheduler attached, which produced 31 soft lockups.
-I switched to paravirtualization ``None'', which also fixed the guest.
-The settings, kernel command line, and SHA-256 hashes of the scheduler, probe, and scripts are recorded with every run.
+\textbf{Setup.} All experiments ran in an Ubuntu virtual machine under VirtualBox, with 4 CPUs, 4\,GB of RAM, and Linux 7.0.
+With VirtualBox's KVM paravirtualization setting, the guest froze even when no custom scheduler was loaded, so I switched that setting to ``None''.
 
-\textbf{Workloads.} The \emph{foreground probe} wakes at absolute 10\,ms deadlines on \texttt{CLOCK\_MONOTONIC}, spins for 1\,ms, and records wake-up lateness (actual minus intended wake time).
-It counts a deadline miss when its work finishes after the next period begins, i.e.\ at roughly 9\,ms of lateness.
-The \emph{build} is 10 sequential clean builds of the kernel's \texttt{libbpf} with \texttt{make -j4}, each into a fresh, empty output directory.
-\emph{Cache protocol:} one unmeasured build warms the page cache before the first round, so every measured run is a clean build with a warm cache, and ccache is not installed.
-Probe and build run in separate cgroups.
+\textbf{Workloads.} A small \emph{probe} program stands in for an interactive application.
+It wakes up every 10\,ms, does 1\,ms of work, and records how late each wake-up was compared with when it should have happened.
+I call this delay its \emph{lateness}.
+I report the 99th percentile (\emph{p99}), the delay that 99\% of wake-ups stay under.
+A user rarely notices the average delay but does notice the occasional long stall, so the tail is what matters here.
+If a wake-up is so late that the probe's work is not done before the next period starts, it counts as a \emph{deadline miss}.
+The \emph{build} is the kernel's \texttt{libbpf} library, built from scratch 10 times in a row with \texttt{make -j4}.
+The probe and the build run in separate cgroups.
 
 \textbf{Configurations.}
-\emph{idle}: probe alone (the VM's timer floor).
+\emph{idle}: the probe alone, which shows the best the VM can do.
 \emph{eevdf}: default Linux.
-\emph{static}: EEVDF with the probe pinned to CPUs 0--1 and the build to 2--3.
-\emph{scx}: \bl{} attached with no reservation, i.e.\ the \texttt{scx\_simple} policy (control).
-\emph{reserve}: \texttt{-r 0x3}.
-\emph{borrow}: \texttt{-r 0x3 -b}.
+\emph{static}: default Linux, with the probe pinned to CPUs 0--1 and the build to CPUs 2--3.
+\emph{scx}: \bl{} with no reserved CPUs, which behaves like the original \texttt{scx\_simple}.
+\emph{reserve}: \bl{} reserving CPUs 0--1, without borrowing.
+\emph{borrow}: \bl{} reserving CPUs 0--1, with borrowing.
 
-\textbf{Protocol and statistics.} The proposal promised at least five runs; following the instructor's feedback, I sized the experiment from two pilot runs.
-The closest pre-registered comparison needed about 9 rounds for 80\% power, so I ran 10.
-Each round runs every configuration once, in an order rotated each round.
-The unit of analysis is the round.
-For each comparison I compute the per-round log ratio and report its geometric mean with a 95\% $t$ confidence interval, a two-sided paired $t$-test, and an exact Wilcoxon signed-rank test~\cite{wilcoxon45}, with Holm correction~\cite{holm79} within the primary and secondary families.
-The plan was written in the project log before the data existed.
-A run is discarded and repeated if the guest wall clock jumped ahead of \texttt{CLOCK\_MONOTONIC} by more than 2\,s, i.e.\ the host paused the VM.
-This happened 4 times, each a ${\sim}$20-minute pause, and each run was repeated.
-All 60 main runs and 36 sweep runs were valid, and the kernel logged no lockups.
+\textbf{Method.} I wrote down the analysis plan before collecting any data.
+I ran 10 rounds, a number chosen from two pilot runs.
+Each round runs every configuration once, and the order changes from round to round so that slow drift in the VM does not favor any one configuration.
+For each comparison, I take the ratio between the two configurations in every round and test whether it differs from 1, using both a paired $t$-test and a Wilcoxon signed-rank test~\cite{wilcoxon45}, with Holm's correction for running several tests~\cite{holm79}.
+If the host paused the VM during a run, that run was thrown out and repeated.
+This happened 4 times, and after the repeats all 60 runs were usable.
 
 \begin{figure}[t]
 \centering\includegraphics[width=\columnwidth]{figs/tradeoff.pdf}
 \vspace{-6mm}
-\caption{Build time against probe p99 lateness. Small marks are rounds; large marks are means of 10 rounds. Static and reserve means coincide. Lower-left is better.}
+\caption{Build time against the probe's p99 lateness. Each small mark is one round and each large mark is the mean of 10 rounds. Lower and further left is better. The static and reserve means sit on top of each other.}
 \label{fig:tradeoff}
 \end{figure}
 
@@ -148,7 +166,7 @@ reserve & 1.20 & 1.63$\pm$0.17 & 0 & 29.4$\pm$0.2 & 53\% \\
 borrow  & 1.56 & 2.65$\pm$0.24 & 0 & 17.0$\pm$0.6 & 76\% \\
 \bottomrule
 \end{tabular}
-\caption{Means over 10 rounds ($\pm$ 95\% CI). Misses are pooled over all periods. \emph{busy} is the mean utilization of all 4 CPUs.}
+\caption{Means over 10 rounds, with 95\% confidence intervals. \emph{miss} is the share of all 10\,ms periods in which the probe missed its deadline. \emph{busy} is the average load across all four CPUs.}
 \label{tab:main}
 \end{table}
 
@@ -157,7 +175,7 @@ borrow  & 1.56 & 2.65$\pm$0.24 & 0 & 17.0$\pm$0.6 & 76\% \\
 \setlength{\tabcolsep}{3pt}
 \begin{tabular}{llrcl}
 \toprule
-comparison & metric & ratio & 95\% CI & $p_t$ / $p_W$ (Holm) \\
+comparison & metric & ratio & 95\% CI & $p$ ($t$ / Wilcoxon) \\
 \midrule
 \textbf{H1} borrow/eevdf & p99 & 0.551 & 0.51--0.60 & 8e-8 / 0.004 \\
 \textbf{H2} borrow/static & build & 0.579 & 0.56--0.60 & 6e-11 / 0.004 \\
@@ -171,93 +189,92 @@ borrow/scx & build & 0.920 & 0.85--0.99 & 0.06 / 0.02 \\
 reserve/static & build & 1.001 & 0.98--1.02 & 0.88 / 1.0 \\
 \bottomrule
 \end{tabular}
-\caption{Paired comparisons, $n=10$ rounds. The ratio is the geometric mean of per-round ratios. The exact Wilcoxon $p$ has a floor of 0.002 at $n=10$.}
+\caption{Paired comparisons over 10 rounds. A ratio below 1 means the first configuration had the lower value. Ratios are geometric means of the per-round ratios, and $p$-values are Holm-corrected. With 10 rounds, the Wilcoxon test cannot report a $p$-value below 0.002.}
 \label{tab:stats}
 \end{table}
 
 \textbf{Results.}
-Table~\ref{tab:main} and Figure~\ref{fig:tradeoff} summarize the main experiment.
-\emph{Both hypotheses hold} (Table~\ref{tab:stats}).
-Borrowing's p99 was 0.55$\times$ EEVDF's, lower in all 10 rounds (H1), and its build took 0.58$\times$ as long as the static split's, shorter in all 10 rounds (H2).
-Its build also took 28\% less time than under EEVDF, and it missed no deadlines in 17{,}990 periods, against 91 misses for EEVDF.
-Borrowing is not free: its p99 is 1.54$\times$ static's and 1.63$\times$ reserve's, about 1\,ms more, and every round agrees.
-Fixed reservation and the static split are statistically indistinguishable on build time (ratio 1.001, $p=0.88$); this is a failure to find a difference, not proof that they are equivalent.
-The sched\_ext policy without reservation (\emph{scx}) builds fast but more than doubles EEVDF's p99 and misses 4.4\% of deadlines.
+Table~\ref{tab:main} and Figure~\ref{fig:tradeoff} show the main results, and Table~\ref{tab:stats} gives the statistical tests.
+Both hypotheses are supported, and each one held in all 10 rounds.
+For H1, borrowing's p99 lateness was 45\% lower than EEVDF's (2.7\,ms against 4.8\,ms).
+For H2, the build with borrowing took 42\% less time than with the static split (17\,s against 29\,s).
+Borrowing also built faster than EEVDF, and the probe never missed a deadline.
+
+Borrowing is not free, though.
+Its p99 is about 1\,ms higher than with strict reservation (\emph{reserve} or \emph{static}), where the reserved CPUs are never lent out.
+\emph{reserve} and \emph{static} performed about the same.
+The original sched\_ext policy (\emph{scx}) built quickly, but its p99 lateness was more than twice EEVDF's.
 
 \begin{figure}[t]
 \centering\includegraphics[width=\columnwidth]{figs/ccdf.pdf}
 \vspace{-6mm}
-\caption{Complementary CDF of every wake-up lateness sample, pooled over 10 rounds (log--log).}
+\caption{How often the probe woke up later than a given delay, over all wake-ups in the 10 rounds (both axes logarithmic). A curve that drops sooner means fewer long delays.}
 \label{fig:ccdf}
 \end{figure}
 
 \begin{figure}[t]
 \centering\includegraphics[width=\columnwidth]{figs/percpu.pdf}
 \vspace{-6mm}
-\caption{Mean per-CPU utilization during the build (CPUs 0--1 are reserved).}
+\caption{How busy each CPU was during the build, averaged over 10 rounds. CPUs 0 and 1 are the reserved ones.}
 \label{fig:percpu}
 \end{figure}
 
-\textbf{Sensitivity} (3 rounds each, descriptive only).
-The ordering held under all three variations.
-With \texttt{make -j8}, EEVDF's p99 rose to 6.5\,ms, while borrow's stayed at 2.4\,ms with a build 0.57$\times$ static's.
-With a 30\% duty cycle (3\,ms of work per period), EEVDF missed 2.5\% of deadlines and borrow 4 of 6{,}174, with p99 3.7 vs.\ 2.6\,ms.
-With one reserved CPU (\texttt{-r 0x1}), borrow's p99 was 3.0\,ms (EEVDF 4.7) and its build 0.67$\times$ static's.
-In that setting, however, \emph{reserve} was slightly worse than \emph{static} (p99 2.3 vs.\ 1.8\,ms).
+\textbf{Sensitivity.} I also ran three variations of the experiment, with 3 rounds each: twice as many build jobs (\texttt{-j8}), a heavier probe (3\,ms of work instead of 1\,ms), and a single reserved CPU.
+In all three, borrowing still had lower lateness than EEVDF and a shorter build than the static split.
+With a single reserved CPU, however, \emph{reserve} did slightly worse than \emph{static}.
 
 \section{Discussion}
-\textbf{Why EEVDF is late.} With \texttt{-j4} on 4 CPUs, each CPU usually has at least one compiler runnable when the probe wakes.
-EEVDF lets the probe preempt only when it is eligible and its virtual deadline is earlier than the current task's.
-A probe that just ran 1\,ms has spent some of its lag, so it sometimes waits for a compiler's slice to end.
-The CCDF (Figure~\ref{fig:ccdf}) shows this as a long shoulder from 1 to ${\sim}$10\,ms.
-More build jobs (\texttt{-j8}) mean more candidates ahead of it, and p99 rises accordingly.
+\textbf{Why EEVDF is late.} With four build jobs on four CPUs, a compiler is usually running on every CPU when the probe wakes up.
+EEVDF lets the probe preempt the compiler only if the probe is still owed CPU time.
+Having just used 1\,ms, the probe often is not, so it waits until the compiler's turn ends.
+In Figure~\ref{fig:ccdf}, this shows up as a long tail of delays between 1 and 10\,ms.
+With more build jobs (\texttt{-j8}), more tasks compete for each CPU and the delays grow.
 
-\textbf{Why the sched\_ext policy builds fast but is worse for latency.} \texttt{scx\_simple} has no wake-up preemption, and its slices are 20\,ms, which the slow tick lengthens further.
-A waking probe waits in the shared queue until some CPU's slice ends or a compiler blocks on I/O, so its lateness is spread up to a full slice.
-The CCDF of \emph{scx} reaches the 9\,ms miss threshold at about 2\% of wake-ups.
-The same property helps the build: long uninterrupted slices mean fewer context switches and warmer caches for \texttt{cc1}, which is the most plausible explanation for the 0.78$\times$ build time against EEVDF.
-I did not measure context switches or cache misses, so this remains a hypothesis.
-\emph{borrow} keeps most of this speed: its build CPUs run the same long-slice policy.
+\textbf{Why the original sched\_ext policy builds fast but responds slowly.} \texttt{scx\_simple} never interrupts a running task when another one wakes up, and each turn lasts up to 20\,ms.
+A probe that wakes up has to wait until some CPU's turn ends, so it can be late by nearly a full turn.
+The same long turns help the build, because fewer switches between tasks leave more time for real work.
+This is my best explanation for the faster build, but I did not measure task switches directly.
+\emph{borrow} keeps most of this speed because its build CPUs follow the same policy.
 
-\textbf{Why reservation isolates.} Under \emph{reserve} and \emph{static}, the probe has two CPUs to itself apart from occasional unrelated tasks.
-Its lateness distribution tracks the idle floor down to about one wake-up in a thousand (Figure~\ref{fig:ccdf}).
-The cost is visible in Figure~\ref{fig:percpu}: CPUs 0--1 are 7--10\% busy, so the build runs on two CPUs and takes 1.26$\times$ EEVDF's time.
+\textbf{Why reservation protects the probe.} Under \emph{reserve} and \emph{static}, the probe has CPUs 0 and 1 nearly to itself, so its lateness is close to the idle case (Figure~\ref{fig:ccdf}).
+Figure~\ref{fig:percpu} shows what this costs.
+CPUs 0 and 1 are about 10\% busy or less, so the build effectively runs on two CPUs instead of four.
 
-\textbf{Why borrowing costs about 1\,ms.} Under \emph{borrow}, CPUs 0--1 are 69--72\% busy, so the probe usually wakes to find a borrowed build running on its CPU.
-Reclaim needs an enqueue on the waking path, an IPI, and a context switch, and the build may be inside a non-preemptible kernel section when the IPI arrives.
-The borrow slice bounds the worst case: if a kick is missed, the build gives up the CPU within 5\,ms anyway.
-The data fit this bound: borrow's lateness tail ends at about 5--6\,ms (Figure~\ref{fig:ccdf}, median max 4.3\,ms), while EEVDF's extends past 20\,ms.
-A shorter borrow slice would tighten the tail at the cost of more switches; I did not sweep it.
+\textbf{Why borrowing adds about 1\,ms.} Under \emph{borrow}, CPUs 0 and 1 are around 70\% busy (Figure~\ref{fig:percpu}).
+This means that when the probe wakes up, a build task is usually already on its CPU.
+Getting the CPU back takes a kick, an interrupt, and a switch between tasks, and each step adds a little delay.
+The 5\,ms borrowing limit caps the worst case, since even if a kick were missed, the build would give up the CPU within 5\,ms.
+Figure~\ref{fig:ccdf} is consistent with this.
+Borrowing's delays stop at about 5 to 6\,ms, while EEVDF's go past 20\,ms.
+A shorter limit would probably reduce the delay further at the cost of more task switches, but I did not test other limits.
 
-\textbf{Why reserve trails static with one reserved CPU.} With \texttt{-r 0x1}, CPU~0 hosts the probe and every unrelated task that \bl{} lets run there, and those tasks get one turn per four foreground slices.
-A cpuset leaves unrelated tasks to EEVDF on all 4 CPUs, so CPU~0 is quieter.
-With $n=3$, this is a lead to investigate, not a finding.
+\textbf{Why reserve trails static with one reserved CPU.} With only CPU~0 reserved, the probe shares it with every unrelated task that \bl{} sends there.
+A cpuset leaves those tasks to EEVDF, which spreads them over all four CPUs, so CPU~0 stays quieter.
+With only 3 rounds, I treat this as something to look into rather than a firm result.
 
 \textbf{Limitations.}
-(1)~One 4-vCPU VM.
-The host paused it several times (each detected and the run repeated), steal time is not reported under paravirtualization ``None'', and the clocksource is \texttt{acpi\_pm}.
-The idle floor (p99 1.16\,ms) bounds the resolution of any comparison.
-Early in development, 1\,s sleeps sometimes returned seconds late; the 10\,ms probe did not show this.
-(2)~The probe is synthetic, and the build is small (about 2\,s per \texttt{libbpf} build).
-(3)~Borrowing pauses whenever \emph{any} foreground task is queued, which is conservative.
-The pinned-task rule lets a pinned non-foreground hog take about half a reserved CPU.
-(4)~The VM exposes no SMT or NUMA structure, so the topology awareness mentioned in the proposal had nothing to act on.
-(5)~The sweeps used 3 rounds and are descriptive.
-(6)~The build speedup under sched\_ext is explained by a plausible mechanism, not a measurement.
+(1)~All results come from one 4-CPU virtual machine.
+Even the probe running alone is about 1\,ms late at p99, which limits how small a difference I can measure.
+(2)~The probe is a synthetic stand-in for a real interactive program, and the build is small: one \texttt{libbpf} build takes only about 2\,s.
+(3)~Borrowing stops whenever any foreground task is waiting anywhere, which is more cautious than it needs to be.
+The pinned-task rule also lets a CPU-heavy pinned task take up to about half of a reserved CPU.
+(4)~The VM has no hyperthreads or NUMA nodes, so the topology awareness mentioned in my proposal had nothing to work with.
+(5)~The sensitivity runs used only 3 rounds each, so they show trends, not proven differences.
 
 \section{Conclusion}
-Reserving CPUs for foreground work in a sched\_ext scheduler makes an interactive task's wake-up latency nearly as good as on an idle machine.
-Letting builds borrow those CPUs in short, preemptible slices recovers the lost throughput.
-The result is a build 42\% shorter than a static split and a p99 45\% lower than EEVDF.
-The remaining gap to strict isolation is the cost of reclaim, and the borrow slice bounds it.
-A tick-driven design failed in this VM; every latency-critical decision had to be made on an event and delivered by an IPI.
+Reserving CPUs for interactive work makes an interactive task almost as responsive as on an idle machine, but it wastes CPU time.
+Letting the build borrow those CPUs in short turns that can be cut off at any time recovers most of that time.
+With \bl, the build took 42\% less time than with a static split, and the interactive task's p99 delay was 45\% lower than under Linux's default scheduler.
+What remains is a small delay of about 1\,ms for taking a CPU back, and the 5\,ms borrowing limit keeps it bounded.
+The biggest lesson from building it was that timer ticks in a VM are too slow and irregular to rely on, so time-critical decisions have to be made the moment a task wakes up.
 
-\textbf{Demo:} \zoomlink.\quad \textbf{Code:} \codelink.
-{\sloppy\textbf{Build and run} (Linux $\ge$ 6.12 with \texttt{CONFIG\_SCHED\_CLASS\_EXT}, clang, bpftool):
-\texttt{cd tools/sched\_ext \&\& make scx\_simple}, then \texttt{sudo build/bin/scx\_simple -F /sys/fs/cgroup/FG -B /sys/fs/cgroup/BUILD -r 0x3 -b}.
-Tests: \texttt{sudo python3 test\_build\_latency.py -{}-reservation} and \texttt{-{}-borrow}.
-Reproducing the evaluation: \texttt{gcc -O2 -o eval/latency\_probe eval/latency\_probe.c}, then \texttt{sudo bash eval/run\_final\_eval.sh} (about 50\,min) and \texttt{python3 eval/analyze\_final.py <out>}.
-Raw data: \texttt{Logs/final-20261210-175044/}.\par}
+{\raggedright
+\textbf{Demo:} \zoomlink.\\
+\textbf{Code:} \codelink.\par}
+\textbf{Build and run.} The repository's \texttt{README.md} has complete instructions.
+\texttt{scripts/setup.sh} builds the scheduler and the probe.
+The scheduler is then attached with \texttt{sudo scx\_simple -F \textit{FG} -B \textit{BUILD} -r 0x3 -b}, where \texttt{\textit{FG}} and \texttt{\textit{BUILD}} are the two cgroup directories.
+The README also explains how to rerun the evaluation; the raw data are in \texttt{results/final-20261210-175044/}.
 
 \textbf{Acknowledgments and sources.} \bl{} is derived from the upstream \texttt{scx\_simple} example (GPL-2.0) by Meta Platforms, Tejun Heo, and David Vernet~\cite{scxsimple}.
 The following are my additions: classification, reservation, borrowing and reclaim, the pinned-task and starvation rules, the statistics, the test harness, the probe, the evaluation and analysis scripts, and all experiments.
